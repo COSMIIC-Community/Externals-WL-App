@@ -1861,7 +1861,8 @@ void setChargerParams(uint8_t* params)
 #define MAX_ERR_SYS		5 //maximium number of errors trying to read sys power levels before error
 #define MAX_ERR_CD		5 //maximium number of errors trying to read CD power levels before error
 
-#define TIME_MIN_TARGET_CHANGE 5 //in s
+#define TIME_INCREASE_TARGET 30 //in s (time to wait for tempetature to settle before changing again)
+#define TIME_DECREASE_TARGET 10 //in s (time to wait for tempetature to settle before changing again)
 #define TARGET_INCREMENT 5
 #define TARGET_MAX      100
 #define TARGET_MIN      20
@@ -1872,8 +1873,10 @@ void setChargerParams(uint8_t* params)
 #define TIME_OUT_COUPLING  120 //in s (max time with insufficient coupling (charging command = 0))
 #define TIME_OUT_COILTEMP   5 //in s  (max time with invalid external coil temperature)
 #define TIME_TO_BOOT	   16 //in s  (expected time for PM to get through boot to app)
-#define TIME_WARN_RADIO     5 //in s 
-#define TIME_WARN_COUPLING  5// in s
+#define TIME_WARN_RADIO     5 //in s  (time since last valid radio message until warning appears)
+#define TIME_WARN_COUPLING  5// in s  (time since last sufficient coupling message until warning appears)
+#define TIME_PLAY_COMPLETED 300 //in s (time interval between playing charge completed sounds) 
+#define TIME_REDUCE_COILV   2  //in s (time interval between reducing coil drive voltage, allowing time for VREC to settle) 
 
 #define CHARGING_ERROR_NONE         0
 #define CHARGING_ERROR_RADIO        1 //timed out on radio but did communicate with app
@@ -1903,12 +1906,15 @@ void setChargerParams(uint8_t* params)
 #define UNCOUPLED    0
 #define COUPLED      1
 #define FULLYCOUPLED 2
-
-#define VREC_MIN_STEADY   125  //avoid VREC below 10V while steady
-#define VREC_MIN_STEPPING 185  //avoid VREC below 15V while stepping.  This can be lower for a deep implant, but needs to be higher for shallow implant
-#define VREC_MAX_STEADY   135  //avoid VREC above 13V while steady
-#define VREC_MAX_STEPPING 195  //avoid VREC above 18V while stepping
-#define VREC_MAX_QUICK    210  //avoid VREC above 20V ever
+                               //Note these thresholds could be lower for a deeper implant or 
+							   // using newer firmware with stepup/steady/stepdown/dropout vs stepup/steady/dropout
+#define VREC_MIN          100  //avoid VREC below 10.0V with temperature warning (8V minimum)
+#define VREC_MIN_STEADY   125  //avoid VREC below 12.5V while steady (8V minimum)
+#define VREC_MIN_STEPPING 185  //avoid VREC below 18.5V while stepping (12V minimum)
+#define VREC_MAX_STEADY   145  //avoid VREC above 14.5V while steady
+#define VREC_MAX_STEPPING 195  //avoid VREC above 19.5V while stepping
+#define VREC_MAX_QUICK    220  //avoid VREC above 22.0V ever. results in quick changes
+#define VREC_SLOW_DEC 	  160  //avoid quick drive decreases when VREC is below 16.0V
 
 #define DISPLAY_NONE 0
 #define DISPLAY_WAITINGFORBOOT 1
@@ -2016,6 +2022,9 @@ void charge(void)
 	uint16_t uncoupleSoundNotes[6] = {478, 758, 956, 1275, 1517, 1911};
 	uint16_t uncoupleSoundTimes[6] = {50, 50, 100, 125, 150, 200};
 
+	uint16_t completedSoundNotes[11] = {1517,   0, 1517,   0, 1911, 1911, 1517, 956, 478,   0, 478};
+	uint16_t completedSoundTimes[11] = { 150, 100,  150, 150,  150,  100,  100, 100, 200, 100, 200};
+	
 	uint8_t playsound = PLAYSOUND_NONE;
 
 
@@ -2043,7 +2052,8 @@ void charge(void)
 	
 	uint16_t delayCycle;
 	uint64_t timeCycle;
-	uint64_t timeCheckAppRadio, timeCheckBootRadio, timeCheckCoupling, timeCheckTargetChange, timeCheckStart, timeCheckBootloader, timeCheckCoil;
+	uint64_t timeCheckAppRadio, timeCheckBootRadio, timeCheckCoupling, timeCheckTargetChange, timeCheckStart, \
+	         timeCheckBootloader, timeCheckCoil, timeCheckReduceCoilV, timeCheckPlayCompleted;
 	uint32_t timeSince;
 	uint16_t vrecMin = VREC_MIN_STEPPING; 
 	uint16_t vrecMax = VREC_MAX_STEPPING;
@@ -2065,6 +2075,7 @@ void charge(void)
 	char logStr[120];
 
 	uint8_t rtc[7] = {0,0,0,0,0,0,0}; //sec, min, hour, weekday, day, month, year in BCD format        
+	bool chargeComplete = false;
 
 	//Turn on the Coil
 	if(chargerParams.optimalfreq == 0)
@@ -2089,9 +2100,9 @@ void charge(void)
 	timeCheckCoil = timeCheckStart; //time since last valid Coil temperature check or Start
 	timeCheckBootloader = 0; //time since first successful sequential messages with PM Boot 
 	timeCheckAppRadio = 0; //time since last message with PM App 
+	timeCheckPlayCompleted = 0;
+	timeCheckReduceCoilV = 0;
 	//startWatchdog();
-
-	bool madeChangeLastCycle = true;
 
 	OutputDisplay(1, "","","","",0,0,0,0 ); //Clear Display
 	
@@ -2547,21 +2558,20 @@ void charge(void)
 						{
 							charWarnCoilTemp = CG_TRIANGLE;	
 						}
-						//reduce coil voltage if VREC is above the No Charge Threshold
-						if (vrec >= VREC_MIN_STEADY && voltageSetting > minVoltageSetting)
+						//reduce coil voltage if VREC is above the minimum needed 
+						if (vrec >= VREC_MIN && voltageSetting > minVoltageSetting)
 						{
 							if (vrec >  VREC_MAX_QUICK)
 							{
 								voltageSetting -= 500; 
-								if(voltageSetting < minVoltageSetting)
-								{
-									voltageSetting = minVoltageSetting;
-								}
-								setDCDC(voltageSetting);	
 							}
 							else
 							{
 								voltageSetting -= stepVoltage;
+							}
+							if(voltageSetting < minVoltageSetting)
+							{
+								voltageSetting = minVoltageSetting;
 							}
 							setDCDC(voltageSetting);
 							LOG_INF("PM or Coil Temp Warn, reducing coil voltage: %d ", voltageSetting);
@@ -2614,22 +2624,22 @@ void charge(void)
 						{
 							if (voltageSetting > minVoltageSetting)
 							{
-								if (vrec < VREC_MAX_QUICK && madeChangeLastCycle) //skip this cycle, allow VREC to stabilize unless VREC is very high 
-								{
-									madeChangeLastCycle = false;
-								}
-								else
+								//allow VREC to stabilize unless VREC is very high 
+								if (vrec > VREC_MAX_QUICK || (k_uptime_get()-timeCheckReduceCoilV)/1000 > TIME_REDUCE_COILV) 
 								{
 									if (vrec > VREC_MAX_QUICK)
 									{
 										delta = -50; //step down 0.5V
 									}
-									else 
+									else if (vrec < VREC_SLOW_DEC) 
 									{
-										delta = -((vrec - vrecMax)/50 + 1);  
+										delta = -1; //step down of 0.01V
+									}
+									else {
+										delta = -((vrec - vrecMax)/20 + 1);  //change is proportional to how off we are
 										if(delta<-5)
 										{
-											delta = -5; //max step down of 0.05
+											delta = -5; //max step down of 0.05V
 										}
 									}
 									voltageSetting += delta*stepVoltage; //delta is neg
@@ -2638,7 +2648,7 @@ void charge(void)
 										voltageSetting = minVoltageSetting;
 									}
 									setDCDC(voltageSetting);
-									madeChangeLastCycle = true;
+									timeCheckReduceCoilV = k_uptime_get();
 									LOG_INF("decreasing coil voltage: %d ", voltageSetting);
 								}
 							}
@@ -2654,20 +2664,42 @@ void charge(void)
 					}
 					displayMode = DISPLAY_PMFEEDBACK;
 					
+					//Consider battery full if voltage > 4050 and the current into the battery has tapered below 50% of the commanded current
+					//play sound up to once every 5 minutes
+					if (BavgV > 4050 && BavgI/10 < cmd/2) {
+						chargeComplete = true;
+						if(timeCheckPlayCompleted == 0 || (k_uptime_get()-timeCheckPlayCompleted)/1000 >= TIME_PLAY_COMPLETED)
+						{
+							playsound = PLAYSOUND_CHARGEFULL;
+							timeCheckPlayCompleted = k_uptime_get();
+						}
+					} else {
+						chargeComplete = false;
+					}
+					
+					
 
 					//If the target current should be adjusted:
 					if (tempPM <= PM_GOOD_TEMP  && tempCD <= COIL_GOOD_TEMP && 
+							target < TARGET_MAX)
+					{
+						target = TARGET_MAX;
+						target |= 0x80;
+						timeCheckTargetChange = k_uptime_get();
+						LOG_INF("PM Temp Good, allowing max charge target");
+					}
+					else if (tempPM < PM_WARN_TEMP  && tempCD < COIL_WARN_TEMP && 
 							target + TARGET_INCREMENT <= TARGET_MAX &&
-							(k_uptime_get()-timeCheckTargetChange)/1000 >= TIME_MIN_TARGET_CHANGE)
+							(k_uptime_get()-timeCheckTargetChange)/1000 >= TIME_INCREASE_TARGET)
 					{
 						target += TARGET_INCREMENT;
 						target |= 0x80;
 						timeCheckTargetChange = k_uptime_get();
-						LOG_INF("PM Temp Warn, increasing charge target");
+						LOG_INF("PM Temp Good, increasing charge target");
 					}
 					else if ((tempPM >= PM_WARN_TEMP || tempCD >= COIL_WARN_TEMP) &&  
 							target - TARGET_INCREMENT >= TARGET_MIN &&
-							(k_uptime_get()-timeCheckTargetChange)/1000 >= TIME_MIN_TARGET_CHANGE)
+							(k_uptime_get()-timeCheckTargetChange)/1000 >= TIME_DECREASE_TARGET)
 					{
 						target -= TARGET_INCREMENT;
 						target |= 0x80;
@@ -2761,21 +2793,7 @@ void charge(void)
 			} 
 			OutputDisplay(0, str, "","","",80,0,0,0);
 		}
-
-		delayCycle = (uint16_t) (k_uptime_get() - timeCycle);
-		LOG_INF("DelayCycle: %dms", delayCycle);
-		if(delayCycle < TIME_CYCLE_LED_ON)
-		{
-			k_msleep(TIME_CYCLE_LED_ON - delayCycle);
-		}
-		if(modeLED & LED_CHARGER) setLEDs(2,0,2);  //turn off green LED so it blinks
-		k_msleep(TIME_CYCLE_LED_OFF);
-
-		if (displayMode == DISPLAY_SERIAL_REV || displayMode == DISPLAY_BOOT_RADIO_MISMATCH)
-		{
-			k_msleep(500); //delay an extra 0.5s to make reading screen easier
-		}
-		
+	
 		if(playsound)
 		{
 			switch(playsound)
@@ -2789,6 +2807,11 @@ void charge(void)
 					audioList.len = sizeof(uncoupleSoundNotes)/sizeof(uncoupleSoundNotes[0]);;
 					memcpy(&audioList.notePeriod[0],uncoupleSoundNotes, sizeof(uncoupleSoundNotes));
 					memcpy(&audioList.noteTime[0],uncoupleSoundTimes, sizeof(uncoupleSoundTimes));
+					break;
+				case PLAYSOUND_CHARGEFULL:
+					audioList.len = sizeof(completedSoundNotes)/sizeof(completedSoundNotes[0]);
+					memcpy(&audioList.notePeriod[0],completedSoundNotes, sizeof(completedSoundNotes));
+					memcpy(&audioList.noteTime[0],completedSoundTimes, sizeof(completedSoundTimes));
 					break;
 				default:
 					audioList.len = 0;	
@@ -2806,6 +2829,20 @@ void charge(void)
 		}
 		
 		feedWatchdog();
+
+		delayCycle = (uint16_t) (k_uptime_get() - timeCycle);
+		LOG_INF("DelayCycle: %dms", delayCycle);
+		if(delayCycle < TIME_CYCLE_LED_ON)
+		{
+			k_msleep(TIME_CYCLE_LED_ON - delayCycle);
+		}
+		if(!chargeComplete && (modeLED & LED_CHARGER)) setLEDs(2,0,2);  //turn off green LED so it blinks unless full
+		k_msleep(TIME_CYCLE_LED_OFF);
+
+		if (displayMode == DISPLAY_SERIAL_REV || displayMode == DISPLAY_BOOT_RADIO_MISMATCH)
+		{
+			k_msleep(500); //delay an extra 0.5s to make reading screen easier
+		}
 
 	} //end WHILE loop
 
@@ -2865,7 +2902,6 @@ void charge(void)
 	if(chargingError == CHARGING_ERROR_NONE) 
 	{ 
 		if(modeLED & LED_CHARGER) setLEDs(0,0,0);
-		//playsound = PLAYSOUND_CHARGEFULL;
 	}
 	else
 	{
@@ -2874,16 +2910,13 @@ void charge(void)
 		
 	}
 
-	switch(playsound) //JML: Add finished charging sound
+	switch(playsound) 
 	{
 		case PLAYSOUND_ERROR:
 			audioList.len =  sizeof(alertSoundNotes)/sizeof(alertSoundNotes[0]);
 			memcpy(&audioList.notePeriod[0],alertSoundNotes, sizeof(alertSoundNotes));
 			memcpy(&audioList.noteTime[0],alertSoundTimes, sizeof(alertSoundTimes));
 			break;	
-		case PLAYSOUND_CHARGEFULL:
-			audioList.len = 0;
-			break;
 		default:
 			audioList.len = 0;
 	}
